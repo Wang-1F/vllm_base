@@ -443,6 +443,7 @@ _TEXT_GENERATION_EXAMPLE_MODELS = {
         "mistralai/Mixtral-8x7B-Instruct-v0.1",
         {"tiny": "TitanML/tiny-mixtral"},
     ),
+    "MTGRForConditionalGeneration": _HfExamplesInfo("mtgr", is_available_online=False),
     "MptForCausalLM": _HfExamplesInfo("mpt", is_available_online=False),
     # FIXME: mosaicml/mpt-7b has been deleted
     "MPTForCausalLM": _HfExamplesInfo("mosaicml/mpt-7b", is_available_online=False),

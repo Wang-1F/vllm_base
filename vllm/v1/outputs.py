@@ -175,6 +175,11 @@ class ModelRunnerOutput:
     # each request due to speculative/jump decoding.
     sampled_token_ids: list[list[int]] = field(default_factory=list)
 
+    # Requests that intentionally complete after prefill without producing a
+    # sampled token. This keeps empty sampled_token_ids as the normal partial
+    # prefill signal for other paths.
+    prefill_only_finished_req_ids: set[str] = field(default_factory=set)
+
     # [num_reqs, max_num_logprobs + 1]
     # [num_reqs, max_num_logprobs + 1]
     # [num_reqs]

@@ -78,7 +78,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.serial_utils import MsgpackDecoder, MsgpackEncoder
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm.v1.utils import compute_iteration_details
+from vllm.v1.utils import compute_iteration_details, mtgr_nvtx_range
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
@@ -198,6 +198,9 @@ class EngineCore:
             or vllm_config.ec_transfer_config.is_ec_consumer
         )
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
+        self.is_mtgr_model = (
+            "MTGRForConditionalGeneration" in vllm_config.model_config.architectures
+        )
 
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None
         if vllm_config.cache_config.enable_prefix_caching or kv_connector is not None:
@@ -343,7 +346,8 @@ class EngineCore:
                 "Disabling KVTransfer for this request."
             )
 
-        self.scheduler.add_request(request)
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/add_request"):
+            self.scheduler.add_request(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
             # to free any pre-admission KV-transfer resources.
@@ -404,6 +408,10 @@ class EngineCore:
         self._iteration_index += 1
 
     def step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/step"):
+            return self._step()
+
+    def _step(self) -> tuple[dict[int, EngineCoreOutputs], bool]:
         """Schedule, execute, and make output.
 
         Returns tuple of outputs and a flag indicating whether the model
@@ -414,23 +422,33 @@ class EngineCore:
         # or finished and not yet removed from the batch.
         if not self.scheduler.has_requests():
             return {}, False
-        scheduler_output = self.scheduler.schedule()
-        future = self.model_executor.execute_model(scheduler_output, non_block=True)
-        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/schedule_execute_submit"):
+            with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/schedule"):
+                scheduler_output = self.scheduler.schedule()
+            with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/execute_model_submit"):
+                future = self.model_executor.execute_model(
+                    scheduler_output, non_block=True
+                )
+            with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/grammar_bitmask"):
+                grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with (
             self.log_error_detail(scheduler_output),
             self.log_iteration_details(scheduler_output),
         ):
-            model_output = future.result()
+            with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/model_output_wait"):
+                model_output = future.result()
             if model_output is None:
-                model_output = self.model_executor.sample_tokens(grammar_output)
+                with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/sample_tokens"):
+                    model_output = self.model_executor.sample_tokens(grammar_output)
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
-        self._process_aborts_queue()
-        engine_core_outputs = self.scheduler.update_from_output(
-            scheduler_output, model_output
-        )
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/process_aborts"):
+            self._process_aborts_queue()
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/update_from_output"):
+            engine_core_outputs = self.scheduler.update_from_output(
+                scheduler_output, model_output
+            )
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
@@ -445,6 +463,12 @@ class EngineCore:
                 self.scheduler.update_draft_token_ids(draft_token_ids)
 
     def step_with_batch_queue(
+        self,
+    ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/step_with_batch_queue"):
+            return self._step_with_batch_queue()
+
+    def _step_with_batch_queue(
         self,
     ) -> tuple[dict[int, EngineCoreOutputs] | None, bool]:
         """Schedule and execute batches with the batch queue.
@@ -480,8 +504,9 @@ class EngineCore:
             if self.is_ec_consumer:
                 model_executed = scheduler_output.total_num_scheduled_tokens > 0
 
-            if self.is_pooling_model or not model_executed:
-                # No sampling required (no requests scheduled).
+            if self.is_pooling_model or self.is_mtgr_model or not model_executed:
+                # No sampling required. MTGR runs as prefill-only and returns a
+                # completed ModelRunnerOutput directly from execute_model().
                 future = cast(Future[ModelRunnerOutput], exec_future)
             else:
                 if not scheduler_output.pending_structured_output_tokens:
@@ -775,20 +800,21 @@ class EngineCore:
         # Note on thread safety: no race condition.
         # `mm_receiver_cache` is reset at the end of LLMEngine init,
         # and will only be accessed in the input processing thread afterwards.
-        if self.mm_receiver_cache is not None and request.mm_features:
-            request.mm_features = self.mm_receiver_cache.get_and_update_features(
-                request.mm_features
-            )
+        with mtgr_nvtx_range(1, "MTGR/vllm/engine_core/preprocess_add_request"):
+            if self.mm_receiver_cache is not None and request.mm_features:
+                request.mm_features = self.mm_receiver_cache.get_and_update_features(
+                    request.mm_features
+                )
 
-        req = Request.from_engine_core_request(request, self.request_block_hasher)
-        if req.use_structured_output:
-            # Note on thread safety: no race condition.
-            # `grammar_init` is only invoked in input processing thread. For
-            # `structured_output_manager`, each request is independent and
-            # grammar compilation is async. Scheduler always checks grammar
-            # compilation status before scheduling request.
-            self.structured_output_manager.grammar_init(req)
-        return req, request.current_wave
+            req = Request.from_engine_core_request(request, self.request_block_hasher)
+            if req.use_structured_output:
+                # Note on thread safety: no race condition.
+                # `grammar_init` is only invoked in input processing thread. For
+                # `structured_output_manager`, each request is independent and
+                # grammar compilation is async. Scheduler always checks grammar
+                # compilation status before scheduling request.
+                self.structured_output_manager.grammar_init(req)
+            return req, request.current_wave
 
     def _eep_scale_up_before_kv_init(self):
         raise NotImplementedError

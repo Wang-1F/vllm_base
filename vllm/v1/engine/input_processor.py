@@ -231,6 +231,62 @@ class InputProcessor:
         else:
             request.request_id = f"{request.external_req_id}-{random_uuid():.8}"
 
+    @staticmethod
+    def _normalize_optional_int_list(name: str, value: Any) -> list[int] | None:
+        if value is None:
+            return None
+        if not isinstance(value, list) or not all(
+            isinstance(item, int) for item in value
+        ):
+            raise ValueError(f"{name} must be a list[int]")
+        return value
+
+    @classmethod
+    def _get_mtgr_segments(
+        cls,
+        decoder_inputs: Mapping[str, Any],
+    ) -> tuple[list[int] | None, list[int] | None]:
+        segment_offsets = cls._normalize_optional_int_list(
+            "segment_offsets", decoder_inputs.get("segment_offsets")
+        )
+        segment_rules = cls._normalize_optional_int_list(
+            "segment_rules", decoder_inputs.get("segment_rules")
+        )
+        alias_offsets = cls._normalize_optional_int_list(
+            "mtgr_segment_offsets", decoder_inputs.get("mtgr_segment_offsets")
+        )
+        alias_rules = cls._normalize_optional_int_list(
+            "mtgr_segment_rules", decoder_inputs.get("mtgr_segment_rules")
+        )
+
+        if (
+            segment_offsets is not None
+            and alias_offsets is not None
+            and segment_offsets != alias_offsets
+        ):
+            raise ValueError(
+                "segment_offsets and mtgr_segment_offsets must match when both "
+                "are provided"
+            )
+        if (
+            segment_rules is not None
+            and alias_rules is not None
+            and segment_rules != alias_rules
+        ):
+            raise ValueError(
+                "segment_rules and mtgr_segment_rules must match when both are provided"
+            )
+
+        mtgr_segment_offsets = (
+            segment_offsets if segment_offsets is not None else alias_offsets
+        )
+        mtgr_segment_rules = segment_rules if segment_rules is not None else alias_rules
+        if (mtgr_segment_offsets is None) != (mtgr_segment_rules is None):
+            raise ValueError(
+                "MTGR requests must provide both segment_offsets and segment_rules"
+            )
+        return mtgr_segment_offsets, mtgr_segment_rules
+
     def process_inputs(
         self,
         request_id: str,
@@ -299,6 +355,9 @@ class InputProcessor:
             prompt_token_ids = decoder_inputs["prompt_token_ids"]
             prompt_embeds = None
             prompt_is_token_ids = None
+        mtgr_segment_offsets, mtgr_segment_rules = self._get_mtgr_segments(
+            decoder_inputs
+        )
 
         sampling_params = None
         pooling_params = None
@@ -364,6 +423,8 @@ class InputProcessor:
             prompt_token_ids=prompt_token_ids,
             prompt_embeds=prompt_embeds,
             prompt_is_token_ids=prompt_is_token_ids,
+            mtgr_segment_offsets=mtgr_segment_offsets,
+            mtgr_segment_rules=mtgr_segment_rules,
             mm_features=mm_features,
             sampling_params=sampling_params,
             pooling_params=pooling_params,
@@ -458,7 +519,10 @@ class InputProcessor:
                             f"by setting --limit-mm-per-prompt at startup."
                         )
 
-        if prompt_ids and tokenizer is not None:
+        is_mtgr_model = "MTGRForConditionalGeneration" in getattr(
+            model_config, "architectures", ()
+        )
+        if prompt_ids and tokenizer is not None and not is_mtgr_model:
             max_input_id = max(prompt_ids, default=0)
 
             # NOTE: tokenizer.max_token_id is the tokenizer’s vocab size while

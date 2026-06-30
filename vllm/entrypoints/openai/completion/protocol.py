@@ -154,6 +154,23 @@ class CompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    segment_offsets: list[int] | None = Field(
+        default=None,
+        description="MTGR segment offsets for token-id completion prompts.",
+    )
+    segment_rules: list[int] | None = Field(
+        default=None,
+        description="MTGR per-segment visibility rules.",
+    )
+    mtgr_segment_offsets: list[int] | None = Field(
+        default=None,
+        description="Alias for segment_offsets, kept explicit for MTGR experiments.",
+    )
+    mtgr_segment_rules: list[int] | None = Field(
+        default=None,
+        description="Alias for segment_rules, kept explicit for MTGR experiments.",
+    )
+
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
@@ -431,6 +448,34 @@ class CompletionRequest(OpenAIBaseModel):
                 "Either prompt or prompt_embeds must be provided and non-empty."
             )
 
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_mtgr_segments(cls, data):
+        has_segments = any(
+            data.get(key) is not None
+            for key in (
+                "segment_offsets",
+                "segment_rules",
+                "mtgr_segment_offsets",
+                "mtgr_segment_rules",
+            )
+        )
+        if not has_segments:
+            return data
+
+        prompt = data.get("prompt")
+        if (
+            not isinstance(prompt, list)
+            or not prompt
+            or not all(isinstance(item, int) for item in prompt)
+        ):
+            raise VLLMValidationError(
+                "MTGR segment fields are only supported for a single token-id "
+                "completion prompt.",
+                parameter="prompt",
+            )
         return data
 
     @model_validator(mode="before")

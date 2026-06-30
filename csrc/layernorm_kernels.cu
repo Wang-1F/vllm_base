@@ -4,10 +4,71 @@
 #include "core/batch_invariant.hpp"
 #include "libtorch_stable/quantization/vectorization_utils.cuh"
 
+#include <cuda_bf16.h>
 #include <torch/cuda.h>
 #include <c10/cuda/CUDAGuard.h>
 
 namespace vllm {
+
+constexpr int kMTGRQKNormHeadDim = 128;
+constexpr int kMTGRQKNormWarpSize = 32;
+constexpr int kMTGRQKNormElemsPerLane =
+    kMTGRQKNormHeadDim / kMTGRQKNormWarpSize;
+constexpr uint32_t kMTGRQKNormFinalMask = 0xffffffffu;
+
+__device__ __forceinline__ float mtgr_qk_norm_warp_reduce_sum(float value) {
+#pragma unroll
+  for (int offset = kMTGRQKNormWarpSize / 2; offset > 0; offset /= 2) {
+    value += __shfl_xor_sync(kMTGRQKNormFinalMask, value, offset);
+  }
+  return value;
+}
+
+__global__ void mtgr_qk_norm_strided_bf16_hd128_kernel(
+    const __nv_bfloat16* __restrict__ input,
+    __nv_bfloat16* __restrict__ output,
+    const __nv_bfloat16* __restrict__ weight,
+    int64_t token_stride,
+    int64_t head_stride,
+    int64_t num_heads,
+    int64_t num_rows,
+    float eps) {
+  const int warps_per_block = blockDim.x / kMTGRQKNormWarpSize;
+  const int warp_id = threadIdx.x / kMTGRQKNormWarpSize;
+  const int lane_id = threadIdx.x % kMTGRQKNormWarpSize;
+  const int64_t row = static_cast<int64_t>(blockIdx.x) * warps_per_block +
+                      static_cast<int64_t>(warp_id);
+  if (row >= num_rows) {
+    return;
+  }
+
+  const int64_t token_idx = row / num_heads;
+  const int64_t head_idx = row % num_heads;
+  const int64_t input_base = token_idx * token_stride + head_idx * head_stride;
+  const int64_t output_base = row * kMTGRQKNormHeadDim;
+
+  float values[kMTGRQKNormElemsPerLane];
+  float sum_squares = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kMTGRQKNormElemsPerLane; ++i) {
+    const int dim = lane_id * kMTGRQKNormElemsPerLane + i;
+    const float x = __bfloat162float(input[input_base + dim]);
+    values[i] = x;
+    sum_squares += x * x;
+  }
+
+  sum_squares = mtgr_qk_norm_warp_reduce_sum(sum_squares);
+  const float inv_rms =
+      rsqrtf(sum_squares / static_cast<float>(kMTGRQKNormHeadDim) + eps);
+
+#pragma unroll
+  for (int i = 0; i < kMTGRQKNormElemsPerLane; ++i) {
+    const int dim = lane_id * kMTGRQKNormElemsPerLane + i;
+    const float scale = 1.0f + __bfloat162float(weight[dim]);
+    output[output_base + dim] =
+        __float2bfloat16_rn(values[i] * inv_rms * scale);
+  }
+}
 
 // TODO(woosuk): Further optimize this kernel.
 template <typename scalar_t, int VEC_SIZE, int NUM_DIMS>
@@ -232,6 +293,36 @@ void rms_norm(torch::Tensor& out,     // [..., hidden_size]
       });
     });
   });
+}
+
+void mtgr_qk_norm_strided_bf16_hd128(torch::Tensor& out,
+                                     torch::Tensor& input,
+                                     torch::Tensor& weight,
+                                     double epsilon) {
+  TORCH_CHECK(out.is_cuda() && input.is_cuda() && weight.is_cuda());
+  TORCH_CHECK(out.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(input.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(weight.scalar_type() == torch::kBFloat16);
+  TORCH_CHECK(input.dim() == 3);
+  TORCH_CHECK(input.size(-1) == vllm::kMTGRQKNormHeadDim);
+  TORCH_CHECK(input.stride(-1) == 1);
+  TORCH_CHECK(weight.is_contiguous());
+  TORCH_CHECK(weight.numel() == vllm::kMTGRQKNormHeadDim);
+  TORCH_CHECK(out.is_contiguous());
+  TORCH_CHECK(out.sizes() == input.sizes());
+
+  const int64_t rows = input.size(0) * input.size(1);
+  constexpr int kWarpsPerBlock = 8;
+  dim3 block(kWarpsPerBlock * vllm::kMTGRQKNormWarpSize);
+  dim3 grid((rows + kWarpsPerBlock - 1) / kWarpsPerBlock);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+  const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+  vllm::mtgr_qk_norm_strided_bf16_hd128_kernel<<<grid, block, 0, stream>>>(
+      reinterpret_cast<const __nv_bfloat16*>(input.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<__nv_bfloat16*>(out.data_ptr<c10::BFloat16>()),
+      reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<c10::BFloat16>()),
+      input.stride(0), input.stride(1), input.size(1), rows,
+      static_cast<float>(epsilon));
 }
 
 #define LAUNCH_FUSED_ADD_RMS_NORM(width)                                    \

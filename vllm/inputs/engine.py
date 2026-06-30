@@ -38,12 +38,26 @@ class TokensInput(_InputOptions):
     prompt: NotRequired[str]
     """The prompt text corresponding to the token IDs, if available."""
 
+    segment_offsets: NotRequired[list[int]]
+    """MTGR segment offsets. Must have length `len(segment_rules) + 1`."""
+
+    segment_rules: NotRequired[list[int]]
+    """MTGR per-segment visibility rules."""
+
+    mtgr_segment_offsets: NotRequired[list[int]]
+    """Alias for `segment_offsets`, kept explicit for MTGR experiments."""
+
+    mtgr_segment_rules: NotRequired[list[int]]
+    """Alias for `segment_rules`, kept explicit for MTGR experiments."""
+
 
 def tokens_input(
     prompt_token_ids: list[int],
     *,
     prompt: str | None = None,
     cache_salt: str | None = None,
+    segment_offsets: list[int] | None = None,
+    segment_rules: list[int] | None = None,
 ) -> TokensInput:
     """
     Construct [`TokensInput`][vllm.inputs.engine.TokensInput]
@@ -55,6 +69,10 @@ def tokens_input(
         inputs["prompt"] = prompt
     if cache_salt is not None:
         inputs["cache_salt"] = cache_salt
+    if segment_offsets is not None:
+        inputs["segment_offsets"] = segment_offsets
+    if segment_rules is not None:
+        inputs["segment_rules"] = segment_rules
 
     return inputs
 

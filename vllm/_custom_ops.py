@@ -432,6 +432,12 @@ def rms_norm(
     torch.ops._C.rms_norm(out, input, weight, epsilon)
 
 
+def mtgr_qk_norm_strided_bf16_hd128(
+    out: torch.Tensor, input: torch.Tensor, weight: torch.Tensor, epsilon: float
+) -> None:
+    torch.ops._C.mtgr_qk_norm_strided_bf16_hd128(out, input, weight, epsilon)
+
+
 def fused_add_rms_norm(
     input: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, epsilon: float
 ) -> None:

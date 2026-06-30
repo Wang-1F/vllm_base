@@ -168,6 +168,13 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "()");
   ops.impl("rms_norm", torch::kCUDA, &rms_norm);
 
+  // MTGR Q/K RMSNorm fast path matching xLLM base for bf16 [tokens, heads, 128].
+  ops.def(
+      "mtgr_qk_norm_strided_bf16_hd128(Tensor! result, Tensor input, "
+      "Tensor weight, float epsilon) -> ()");
+  ops.impl("mtgr_qk_norm_strided_bf16_hd128", torch::kCUDA,
+           &mtgr_qk_norm_strided_bf16_hd128);
+
   // In-place fused Add and RMS Normalization.
   ops.def(
       "fused_add_rms_norm(Tensor! input, Tensor! residual, Tensor weight, "

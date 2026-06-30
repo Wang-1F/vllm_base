@@ -114,6 +114,20 @@ class InputPreprocessor:
     ) -> EmbedsInput:
         return self.renderer._process_embeds(parsed_content)
 
+    @staticmethod
+    def _copy_mtgr_segments(
+        source: Mapping[str, Any],
+        target: TokensInput | MultiModalInput,
+    ) -> None:
+        for key in (
+            "segment_offsets",
+            "segment_rules",
+            "mtgr_segment_offsets",
+            "mtgr_segment_rules",
+        ):
+            if key in source:
+                target[key] = source[key]  # type: ignore[literal-required]
+
     def _truncate_inputs(
         self, inputs: list[int], tokenization_kwargs: dict[str, Any] | None = None
     ) -> list[int]:
@@ -151,6 +165,7 @@ class InputPreprocessor:
         else:
             inputs = tokens_input(prompt_token_ids)
 
+        self._copy_mtgr_segments(parsed_content, inputs)
         if prompt_text := parsed_content.get("prompt"):
             inputs["prompt"] = prompt_text
         if cache_salt := parsed_content.get("cache_salt"):

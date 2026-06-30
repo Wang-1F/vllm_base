@@ -100,6 +100,12 @@ class EngineCoreRequest(
     # `prompt_embeds`. `None` for pure-tokens and pure-embeds requests.
     prompt_is_token_ids: list[bool] | None = None
 
+    # MTGR logical segment metadata. These fields are intentionally separate
+    # from normal attention metadata so the MTGR baseline cannot silently run as
+    # plain causal attention when the experiment expects segment-rule masking.
+    mtgr_segment_offsets: list[int] | None = None
+    mtgr_segment_rules: list[int] | None = None
+
     # Index of the client, used to ensure outputs are sent back to the same
     # client for this request when scaling out the front-end.
     client_index: int = 0
