@@ -42,6 +42,8 @@ class StreamingUpdate:
     max_tokens: int
     arrival_time: float
     sampling_params: SamplingParams | None
+    mtgr_segment_offsets: list[int] | None
+    mtgr_segment_rules: list[int] | None
 
     @classmethod
     def from_request(cls, request: "Request") -> "StreamingUpdate | None":
@@ -53,6 +55,8 @@ class StreamingUpdate:
             max_tokens=request.max_tokens,
             arrival_time=request.arrival_time,
             sampling_params=request.sampling_params,
+            mtgr_segment_offsets=request.mtgr_segment_offsets,
+            mtgr_segment_rules=request.mtgr_segment_rules,
         )
 
 
@@ -67,6 +71,8 @@ class Request:
         arrival_time: float | None = None,
         prompt_embeds: torch.Tensor | None = None,
         prompt_is_token_ids: list[bool] | None = None,
+        mtgr_segment_offsets: list[int] | None = None,
+        mtgr_segment_rules: list[int] | None = None,
         mm_features: list[MultiModalFeatureSpec] | None = None,
         lora_request: "LoRARequest | None" = None,
         cache_salt: str | None = None,
@@ -124,6 +130,8 @@ class Request:
         # prompt_embeds). `None` except when both `prompt_token_ids` and
         # `prompt_embeds` are set and their positions are interleaved.
         self.prompt_is_token_ids = prompt_is_token_ids
+        self.mtgr_segment_offsets = mtgr_segment_offsets
+        self.mtgr_segment_rules = mtgr_segment_rules
         # Cache per-block prompt-embed hashes to avoid rehashing the same
         # tensor slices when generating extra keys.
         self._prompt_embeds_per_block_hashes: dict[tuple[int, int], bytes] = {}
@@ -199,6 +207,8 @@ class Request:
             prompt_token_ids=request.prompt_token_ids,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
+            mtgr_segment_offsets=request.mtgr_segment_offsets,
+            mtgr_segment_rules=request.mtgr_segment_rules,
             mm_features=request.mm_features,
             sampling_params=request.sampling_params,
             pooling_params=request.pooling_params,

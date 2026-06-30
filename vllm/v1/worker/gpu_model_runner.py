@@ -185,7 +185,11 @@ from vllm.v1.spec_decode.ngram_proposer_gpu import (
 from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
 from vllm.v1.spec_decode.utils import update_num_computed_tokens_for_batch_change
 from vllm.v1.structured_output.utils import apply_grammar_bitmask
-from vllm.v1.utils import CpuGpuBuffer, record_function_or_nullcontext
+from vllm.v1.utils import (
+    CpuGpuBuffer,
+    mtgr_nvtx_range,
+    record_function_or_nullcontext,
+)
 from vllm.v1.worker import mamba_utils
 from vllm.v1.worker.cp_utils import (
     check_attention_cp_compatibility,
@@ -429,6 +433,9 @@ class GPUModelRunner(
         )
 
         self.is_pooling_model = model_config.runner_type == "pooling"
+        self.is_mtgr_model = (
+            "MTGRForConditionalGeneration" in model_config.architectures
+        )
         self.enable_prompt_embeds = model_config.enable_prompt_embeds
         self.is_multimodal_raw_input_only_model = (
             model_config.is_multimodal_raw_input_only_model
@@ -974,8 +981,184 @@ class GPUModelRunner(
             )
         return self._mamba_copy_bufs
 
-    def _init_model_kwargs(self):
+    def _init_mtgr_model_kwargs(
+        self,
+        scheduler_output: Any | None,
+        num_input_tokens: int | None,
+    ) -> dict[str, Any]:
+        if not self.is_mtgr_model or scheduler_output is None:
+            return {}
+
+        scheduled_req_ids = list(self.input_batch.req_ids)
+        mtgr_req_ids = [
+            req_id
+            for req_id in scheduled_req_ids
+            if self.requests[req_id].mtgr_segment_offsets is not None
+            or self.requests[req_id].mtgr_segment_rules is not None
+        ]
+        if not mtgr_req_ids:
+            raise ValueError(
+                "MTGR vLLM baseline requires segment_offsets and segment_rules "
+                "on every engine request; refusing to run plain causal attention"
+            )
+        if len(mtgr_req_ids) != len(scheduled_req_ids):
+            missing_req_ids = sorted(set(scheduled_req_ids) - set(mtgr_req_ids))
+            raise ValueError(
+                "MTGR vLLM baseline requires segment_offsets and segment_rules "
+                f"on every scheduled request; missing request ids: {missing_req_ids}"
+            )
+
+        mtgr_batch = []
+        total_live_prompt_tokens = 0
+        for req_id in scheduled_req_ids:
+            req_state = self.requests[req_id]
+            segment_offsets = req_state.mtgr_segment_offsets
+            segment_rules = req_state.mtgr_segment_rules
+            if segment_offsets is None or segment_rules is None:
+                raise ValueError(
+                    "MTGR requests must provide both segment_offsets and "
+                    "segment_rules"
+                )
+            if len(segment_offsets) < 2:
+                raise ValueError("segment_offsets must contain at least two entries")
+            if len(segment_rules) != len(segment_offsets) - 1:
+                raise ValueError(
+                    "segment_rules length must equal len(segment_offsets) - 1"
+                )
+            if segment_offsets[0] != 0:
+                raise ValueError("segment_offsets must start at 0")
+            if any(
+                end < start for start, end in zip(segment_offsets, segment_offsets[1:])
+            ):
+                raise ValueError(
+                    "segment_offsets must be monotonically nondecreasing"
+                )
+            if any(rule not in (0, 1, 2) for rule in segment_rules):
+                raise ValueError(
+                    "segment_rules only supports 0=causal, 1=full, 2=diag"
+                )
+
+            prompt_len = req_state.num_prompt_tokens
+            prefix_match_limit = int(segment_offsets[-2])
+            num_scheduled_tokens = scheduler_output.num_scheduled_tokens.get(req_id)
+            if num_scheduled_tokens is None:
+                raise NotImplementedError(
+                    "MTGR request metadata is present but the request is not "
+                    "scheduled"
+                )
+            matched_prefix = int(req_state.num_computed_tokens)
+            live_prompt_tokens = prompt_len - matched_prefix
+            if matched_prefix < 0 or matched_prefix > prompt_len:
+                raise ValueError(
+                    "MTGR matched prefix must be within the prompt, "
+                    f"got matched_prefix={matched_prefix}, prompt_len={prompt_len}"
+                )
+            if (
+                req_state.output_token_ids
+                or live_prompt_tokens <= 0
+                or num_scheduled_tokens != live_prompt_tokens
+            ):
+                raise NotImplementedError(
+                    "MTGR vLLM prefix-cache baseline supports prompt-suffix "
+                    "prefill only: no chunked prefill, decode, or padding"
+                )
+            if segment_offsets[-1] != prompt_len:
+                raise ValueError(
+                    "segment_offsets[-1] must equal the full prompt length, "
+                    f"got {segment_offsets[-1]} and {prompt_len}"
+                )
+            if prefix_match_limit < 0 or prefix_match_limit > prompt_len:
+                raise ValueError(
+                    "MTGR prefix_match_limit must be within the prompt, "
+                    f"got prefix_match_limit={prefix_match_limit}, "
+                    f"prompt_len={prompt_len}"
+                )
+            if req_state.prompt_token_ids is None:
+                raise ValueError("MTGR prefix-cache baseline requires token-id prompts")
+
+            total_live_prompt_tokens += live_prompt_tokens
+            with mtgr_nvtx_range(1, "MTGR/vllm/gpu_model_runner/mtgr_tensors_to_gpu"):
+                mtgr_batch.append(
+                    {
+                        "req_id": req_id,
+                        "segment_offsets": torch.tensor(
+                            segment_offsets, device=self.device, dtype=torch.int32
+                        ),
+                        "segment_rules": torch.tensor(
+                            segment_rules, device=self.device, dtype=torch.int32
+                        ),
+                        "full_token_ids": torch.tensor(
+                            req_state.prompt_token_ids,
+                            device=self.device,
+                            dtype=torch.long,
+                        ),
+                        "matched_prefix": matched_prefix,
+                        "live_len": live_prompt_tokens,
+                        "prefix_match_limit": prefix_match_limit,
+                        "cacheable_len": prompt_len,
+                    }
+                )
+
+        if (
+            scheduler_output.total_num_scheduled_tokens != total_live_prompt_tokens
+            or (
+                num_input_tokens is not None
+                and num_input_tokens != total_live_prompt_tokens
+            )
+        ):
+            raise NotImplementedError(
+                "MTGR vLLM prefix-cache baseline supports unpadded prompt-suffix "
+                "prefill only"
+            )
+
+        if len(mtgr_batch) == 1:
+            item = mtgr_batch[0]
+            logger.info(
+                "MTGR prefix-cache forward req_id=%s prompt_len=%d "
+                "cacheable_len=%d prefix_match_limit=%d matched_prefix=%d "
+                "live_prompt_tokens=%d cache_policy=full_sequence",
+                item["req_id"],
+                int(item["full_token_ids"].numel()),
+                item["cacheable_len"],
+                item["prefix_match_limit"],
+                item["matched_prefix"],
+                item["live_len"],
+            )
+            return {"mtgr_batch": mtgr_batch}
+
+        logger.info(
+            "MTGR prefix-cache batched forward num_reqs=%d total_live_prompt_tokens=%d "
+            "cache_policy=full_sequence",
+            len(mtgr_batch),
+            total_live_prompt_tokens,
+        )
+        for item in mtgr_batch:
+            logger.info(
+                "MTGR prefix-cache forward req_id=%s prompt_len=%d "
+                "cacheable_len=%d prefix_match_limit=%d "
+                "matched_prefix=%d live_prompt_tokens=%d "
+                "cache_policy=full_sequence batch_size=%d",
+                item["req_id"],
+                int(item["full_token_ids"].numel()),
+                item["cacheable_len"],
+                item["prefix_match_limit"],
+                item["matched_prefix"],
+                item["live_len"],
+                len(mtgr_batch),
+            )
+
+        return {"mtgr_batch": mtgr_batch}
+
+    def _init_model_kwargs(
+        self,
+        scheduler_output: Any | None = None,
+        num_input_tokens: int | None = None,
+    ):
         model_kwargs = dict[str, Any]()
+        with mtgr_nvtx_range(1, "MTGR/vllm/gpu_model_runner/init_mtgr_model_kwargs"):
+            model_kwargs.update(
+                self._init_mtgr_model_kwargs(scheduler_output, num_input_tokens)
+            )
 
         if not self.is_pooling_model:
             return model_kwargs
@@ -1178,6 +1361,8 @@ class GPUModelRunner(
                 prompt_token_ids=new_req_data.prompt_token_ids,
                 prompt_embeds=new_req_data.prompt_embeds,
                 prompt_is_token_ids=new_req_data.prompt_is_token_ids,
+                mtgr_segment_offsets=new_req_data.mtgr_segment_offsets,
+                mtgr_segment_rules=new_req_data.mtgr_segment_rules,
                 mm_features=new_req_data.mm_features,
                 sampling_params=sampling_params,
                 pooling_params=pooling_params,
@@ -1508,6 +1693,9 @@ class GPUModelRunner(
         req_state.prompt_token_ids = new_req_data.prompt_token_ids
         req_state.mm_features = new_req_data.mm_features
         req_state.prompt_embeds = new_req_data.prompt_embeds
+        req_state.prompt_is_token_ids = new_req_data.prompt_is_token_ids
+        req_state.mtgr_segment_offsets = new_req_data.mtgr_segment_offsets
+        req_state.mtgr_segment_rules = new_req_data.mtgr_segment_rules
         req_state.sampling_params = new_req_data.sampling_params
         req_state.pooling_params = new_req_data.pooling_params
         self.late_interaction_runner.register_request(req_id, req_state.pooling_params)
@@ -3320,7 +3508,7 @@ class GPUModelRunner(
 
             input_ids, inputs_embeds = self._prepare_mm_inputs(num_input_tokens)
             model_kwargs = {
-                **self._init_model_kwargs(),
+                **self._init_model_kwargs(scheduler_output, num_input_tokens),
                 **self._extract_mm_kwargs(scheduler_output),
             }
         elif self.enable_prompt_embeds and is_first_rank:
@@ -3348,7 +3536,7 @@ class GPUModelRunner(
                 self.inputs_embeds.gpu[token_ids_idx] = tokens_to_embeds
 
             inputs_embeds = self.inputs_embeds.gpu[:num_input_tokens]
-            model_kwargs = self._init_model_kwargs()
+            model_kwargs = self._init_model_kwargs(scheduler_output, num_input_tokens)
             input_ids = None
         else:
             # For text-only models, we use token ids as input.
@@ -3357,7 +3545,7 @@ class GPUModelRunner(
             # then the embedding layer is not included in the CUDA graph.
             input_ids = self.input_ids.gpu[:num_input_tokens]
             inputs_embeds = None
-            model_kwargs = self._init_model_kwargs()
+            model_kwargs = self._init_model_kwargs(scheduler_output, num_input_tokens)
 
         if self.uses_mrope:
             positions = self.mrope_positions.gpu[:, :num_input_tokens]
@@ -3893,6 +4081,7 @@ class GPUModelRunner(
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         with (
             record_function_or_nullcontext("gpu_model_runner: preprocess"),
+            mtgr_nvtx_range(1, "MTGR/vllm/gpu_model_runner/preprocess"),
             self.synchronize_input_prep(),
         ):
             # Update persistent batch states.
@@ -4109,6 +4298,7 @@ class GPUModelRunner(
                 skip_compiled=has_encoder_input,
             ),
             record_function_or_nullcontext("gpu_model_runner: forward"),
+            mtgr_nvtx_range(1, "MTGR/vllm/gpu_model_runner/forward"),
             self.maybe_get_kv_connector_output(
                 scheduler_output,
                 defer_finalize=defer_kv_connector_finalize,
@@ -4122,7 +4312,37 @@ class GPUModelRunner(
                 **model_kwargs,
             )
 
-        with record_function_or_nullcontext("gpu_model_runner: postprocess"):
+        with (
+            record_function_or_nullcontext("gpu_model_runner: postprocess"),
+            mtgr_nvtx_range(1, "MTGR/vllm/gpu_model_runner/postprocess"),
+        ):
+            if self.is_mtgr_model:
+                if self.broadcast_pp_output or not get_pp_group().is_last_rank:
+                    raise NotImplementedError(
+                        "MTGR prefill-only baseline does not support pipeline "
+                        "parallel output broadcast"
+                    )
+                if deferred_state_corrections_fn:
+                    deferred_state_corrections_fn()
+                    deferred_state_corrections_fn = None
+                req_ids_output = list(self.input_batch.req_ids)
+                req_id_to_index_output = {
+                    req_id: idx for idx, req_id in enumerate(req_ids_output)
+                }
+                return ModelRunnerOutput(
+                    req_ids=req_ids_output,
+                    req_id_to_index=req_id_to_index_output,
+                    sampled_token_ids=[[] for _ in req_ids_output],
+                    prefill_only_finished_req_ids=set(
+                        scheduler_output.num_scheduled_tokens
+                    ),
+                    kv_connector_output=kv_connector_output,
+                    ec_connector_output=ec_connector_output
+                    if self.supports_mm_inputs
+                    else None,
+                    cudagraph_stats=cudagraph_stats,
+                )
+
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
                 hidden_states, aux_hidden_states = model_output

@@ -39,6 +39,8 @@ class NewRequestData:
     lora_request: LoRARequest | None
     prompt_embeds: "torch.Tensor | None" = None
     prompt_is_token_ids: list[bool] | None = None
+    mtgr_segment_offsets: list[int] | None = None
+    mtgr_segment_rules: list[int] | None = None
 
     # Only used for v2 model runner.
     prefill_token_ids: list[int] | None = None
@@ -61,6 +63,8 @@ class NewRequestData:
             lora_request=request.lora_request,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
+            mtgr_segment_offsets=request.mtgr_segment_offsets,
+            mtgr_segment_rules=request.mtgr_segment_rules,
             prefill_token_ids=prefill_token_ids,
         )
 

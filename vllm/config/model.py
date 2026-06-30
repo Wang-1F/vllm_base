@@ -1755,6 +1755,10 @@ class ModelConfig:
             return attn_type != "encoder_decoder"
         else:
             # for generative models
+            if "MTGRForConditionalGeneration" in self.architectures:
+                logger.debug("MTGR baseline does not support chunked prefill.")
+                return False
+
             if attn_type == "encoder_decoder":
                 logger.debug("Encoder decoder models do not support chunked prefill.")
                 return False
@@ -1801,6 +1805,10 @@ class ModelConfig:
             return False
         else:
             # for generative models
+            if "MTGRForConditionalGeneration" in self.architectures:
+                logger.debug("MTGR baseline supports conservative prefix caching.")
+                return True
+
             if attn_type == "hybrid":
                 logger.debug(
                     "Hybrid models do not support prefix caching since the feature "

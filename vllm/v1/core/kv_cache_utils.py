@@ -498,6 +498,22 @@ def _gen_prompt_embeds_extra_hash_keys(
     return [embeds_hash]
 
 
+def _gen_mtgr_extra_hash_keys(
+    request: Request,
+    start_token_idx: int,
+    end_token_idx: int,
+) -> list[tuple[str, str]]:
+    segment_offsets = request.mtgr_segment_offsets
+    segment_rules = request.mtgr_segment_rules
+    if segment_offsets is None or segment_rules is None or len(segment_offsets) < 2:
+        return []
+
+    reusable_prefix_len = segment_offsets[-2]
+    if end_token_idx <= reusable_prefix_len:
+        return []
+    return [("mtgr_target_request", request.request_id)]
+
+
 def generate_block_hash_extra_keys(
     request: Request, start_token_idx: int, end_token_idx: int, start_mm_idx: int
 ) -> tuple[tuple[Any, ...] | None, int]:
@@ -525,9 +541,17 @@ def generate_block_hash_extra_keys(
     prompt_embeds_keys = _gen_prompt_embeds_extra_hash_keys(
         request, start_token_idx, end_token_idx
     )
-
+    mtgr_extra_keys = _gen_mtgr_extra_hash_keys(
+        request,
+        start_token_idx,
+        end_token_idx,
+    )
     extra_keys: list[Any] = (
-        lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
+        lora_extra_keys
+        + mm_extra_keys
+        + cache_salt_keys
+        + prompt_embeds_keys
+        + mtgr_extra_keys
     )
 
     if not extra_keys:

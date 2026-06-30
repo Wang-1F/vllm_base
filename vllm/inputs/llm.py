@@ -115,6 +115,18 @@ class TokensPrompt(_PromptOptions):
     token_type_ids: NotRequired[list[int]]
     """A list of token type IDs to pass to the cross encoder model."""
 
+    segment_offsets: NotRequired[list[int]]
+    """MTGR segment offsets. Must have length `len(segment_rules) + 1`."""
+
+    segment_rules: NotRequired[list[int]]
+    """MTGR per-segment visibility rules."""
+
+    mtgr_segment_offsets: NotRequired[list[int]]
+    """Alias for `segment_offsets`, kept explicit for MTGR experiments."""
+
+    mtgr_segment_rules: NotRequired[list[int]]
+    """Alias for `segment_rules`, kept explicit for MTGR experiments."""
+
 
 class EmbedsPrompt(_PromptOptions):
     """Schema for a prompt provided via token embeddings."""

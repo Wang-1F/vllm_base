@@ -54,7 +54,7 @@ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from vllm.v1.spec_decode.metrics import SpecDecodingStats
 from vllm.v1.structured_output import StructuredOutputManager
-from vllm.v1.utils import record_function_or_nullcontext
+from vllm.v1.utils import mtgr_nvtx_range, record_function_or_nullcontext
 
 logger = init_logger(__name__)
 
@@ -308,6 +308,10 @@ class Scheduler(SchedulerInterface):
         return num_new_tokens
 
     def schedule(self) -> SchedulerOutput:
+        with mtgr_nvtx_range(1, "MTGR/vllm/scheduler/schedule"):
+            return self._schedule()
+
+    def _schedule(self) -> SchedulerOutput:
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -991,6 +995,8 @@ class Scheduler(SchedulerInterface):
         session.num_prompt_tokens = len(session.prompt_token_ids)
         session.arrival_time = update.arrival_time
         session.sampling_params = update.sampling_params
+        session.mtgr_segment_offsets = update.mtgr_segment_offsets
+        session.mtgr_segment_rules = update.mtgr_segment_rules
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
@@ -1250,7 +1256,18 @@ class Scheduler(SchedulerInterface):
         scheduler_output: SchedulerOutput,
         model_runner_output: ModelRunnerOutput,
     ) -> dict[int, EngineCoreOutputs]:
+        with mtgr_nvtx_range(1, "MTGR/vllm/scheduler/update_from_output"):
+            return self._update_from_output(scheduler_output, model_runner_output)
+
+    def _update_from_output(
+        self,
+        scheduler_output: SchedulerOutput,
+        model_runner_output: ModelRunnerOutput,
+    ) -> dict[int, EngineCoreOutputs]:
         sampled_token_ids = model_runner_output.sampled_token_ids
+        prefill_only_finished_req_ids = (
+            model_runner_output.prefill_only_finished_req_ids
+        )
         logprobs = model_runner_output.logprobs
         prompt_logprobs_dict = model_runner_output.prompt_logprobs_dict
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
@@ -1347,7 +1364,26 @@ class Scheduler(SchedulerInterface):
             status_before_stop = request.status
 
             # Check for stop and update request status.
-            if new_token_ids:
+            if req_id in prefill_only_finished_req_ids:
+                if new_token_ids:
+                    raise RuntimeError(
+                        "MTGR prefill-only completion must not include sampled tokens"
+                    )
+                if (
+                    request.mtgr_segment_offsets is None
+                    or request.mtgr_segment_rules is None
+                ):
+                    raise RuntimeError(
+                        "prefill-only completion is only valid for MTGR requests"
+                    )
+                if request.num_computed_tokens < request.num_tokens:
+                    raise RuntimeError(
+                        "MTGR prefill-only completion requires the full prompt to "
+                        "be computed"
+                    )
+                request.status = RequestStatus.FINISHED_STOPPED
+                stopped = True
+            elif new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
                     request, new_token_ids
                 )

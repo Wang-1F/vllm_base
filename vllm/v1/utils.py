@@ -419,6 +419,7 @@ def report_usage_stats(
 
 
 _PROFILER_FUNC = None
+_MTGR_NVTX_LEVEL = None
 
 
 def record_function_or_nullcontext(name: str) -> AbstractContextManager:
@@ -438,6 +439,17 @@ def record_function_or_nullcontext(name: str) -> AbstractContextManager:
 
     _PROFILER_FUNC = func
     return func(name)
+
+
+def mtgr_nvtx_range(level: int, name: str) -> AbstractContextManager:
+    """Return an MTGR-specific NVTX range when VLLM_MTGR_NVTX_LEVEL enables it."""
+    global _MTGR_NVTX_LEVEL
+
+    if _MTGR_NVTX_LEVEL is None:
+        _MTGR_NVTX_LEVEL = envs.VLLM_MTGR_NVTX_LEVEL
+    if _MTGR_NVTX_LEVEL < level or not torch.cuda.is_available():
+        return contextlib.nullcontext()
+    return torch.cuda.nvtx.range(name)
 
 
 def tensor_data(tensor: torch.Tensor) -> memoryview:

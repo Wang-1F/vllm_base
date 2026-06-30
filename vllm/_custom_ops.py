@@ -431,7 +431,6 @@ def rms_norm(
 ) -> None:
     torch.ops._C.rms_norm(out, input, weight, epsilon)
 
-
 def fused_add_rms_norm(
     input: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, epsilon: float
 ) -> None:

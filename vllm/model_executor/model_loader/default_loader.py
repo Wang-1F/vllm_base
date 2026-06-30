@@ -290,6 +290,14 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
+        if self._should_use_fake_weights_from_config(model_config, model):
+            logger.info_once(
+                "No local MTGR safetensors weights found under %s; "
+                "model.load_weights will fake-initialize from config.json.",
+                model_config.model,
+            )
+            return
+
         primary_weights = DefaultModelLoader.Source(
             model_config.model,
             model_config.revision,
@@ -305,6 +313,27 @@ class DefaultModelLoader(BaseModelLoader):
         )
         for source in secondary_weights:
             yield from self._get_weights_iterator(source)
+
+    def _should_use_fake_weights_from_config(
+        self,
+        model_config: ModelConfig,
+        model: nn.Module,
+    ) -> bool:
+        if not getattr(model, "fake_weights_when_no_checkpoint", False):
+            return False
+        model_path = model_config.model
+        if not os.path.isdir(model_path):
+            return False
+        if not os.path.exists(os.path.join(model_path, "config.json")):
+            return False
+
+        allow_patterns = getattr(model, "allow_patterns_overrides", None)
+        if allow_patterns is None:
+            allow_patterns = ["*.safetensors"]
+        return not any(
+            glob.glob(os.path.join(model_path, pattern))
+            for pattern in allow_patterns
+        )
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(

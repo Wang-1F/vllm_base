@@ -597,6 +597,20 @@ class BaseRenderer(ABC, Generic[_T]):
             target_prompt = extract_target_prompt(self.model_config, prompt)
             target_prompt.update(prompt_extras)  # type: ignore[arg-type]
 
+    @staticmethod
+    def _copy_mtgr_segments(
+        source: Mapping[str, Any],
+        target: TokensInput | MultiModalInput,
+    ) -> None:
+        for key in (
+            "segment_offsets",
+            "segment_rules",
+            "mtgr_segment_offsets",
+            "mtgr_segment_rules",
+        ):
+            if key in source:
+                target[key] = source[key]  # type: ignore[literal-required]
+
     # Step 4: Convert to engine inputs
     def _validate_mm_uuids(
         self,
@@ -727,6 +741,7 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = tokens_input(prompt_token_ids)
 
+        self._copy_mtgr_segments(prompt, engine_input)
         if prompt_text := prompt.get("prompt"):
             engine_input["prompt"] = prompt_text
         if cache_salt := prompt.get("cache_salt"):
@@ -785,6 +800,7 @@ class BaseRenderer(ABC, Generic[_T]):
         else:
             engine_input = tokens_input(prompt_token_ids)
 
+        self._copy_mtgr_segments(prompt, engine_input)
         if prompt_text := prompt.get("prompt"):
             engine_input["prompt"] = prompt_text
         if cache_salt := prompt.get("cache_salt"):
